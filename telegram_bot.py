@@ -175,10 +175,31 @@ async def chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ai_reply = ask_ai_tutor(user_text)
     await update.message.reply_text(f"{spell_header}{ai_reply}", parse_mode="Markdown")
 
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Afaa Xonso Telegram Inline Bot is running!")
+    def log_message(self, format, *args):
+        pass  # Keep Render logs clean
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
 if __name__ == "__main__":
+    # 1. Start lightweight HTTP server so Render's port check succeeds immediately
+    threading.Thread(target=run_health_server, daemon=True).start()
+
+    # 2. Start Telegram Inline & Chat Bot
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(InlineQueryHandler(inline_query_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_handler))
     print("Afaa Xonso Inline Bot is running...")
     app.run_polling()
+
