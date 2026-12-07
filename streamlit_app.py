@@ -5,14 +5,67 @@ from collections import Counter
 from rapidfuzz import process, fuzz
 from google import genai
 import streamlit as st
+import streamlit.components.v1 as components
 
+# 1. Use centered layout & collapsed sidebar for narrow mobile Mini App screens
 st.set_page_config(
-    page_title="Afaa Xonso AI Platform",
+    page_title="Afaa Xonso AI",
     page_icon="🇪🇹",
-    layout="wide"
+    layout="centered",
+    initial_sidebar_state="collapsed"
 )
 
-# 1. Cache datasets so the app loads instantaneously
+# 2. Inject Mobile-First CSS & Hide Streamlit Clutter
+st.markdown("""
+<style>
+    /* Tighten top and side padding for mobile screens */
+    .block-container {
+        padding-top: 1rem !important;
+        padding-bottom: 2rem !important;
+        padding-left: 0.85rem !important;
+        padding-right: 0.85rem !important;
+        max-width: 100% !important;
+    }
+    /* Hide Streamlit header, hamburger menu, and footer */
+    header[data-testid="stHeader"], footer, #MainMenu {
+        display: none !important;
+    }
+    /* Make primary action buttons full-width and thumb-friendly */
+    div.stButton > button {
+        width: 100%;
+        border-radius: 10px;
+        padding: 0.6rem 1rem;
+        font-weight: 600;
+    }
+    /* Compact tab labels so all 3 fit on one mobile row */
+    button[data-baseweb="tab"] {
+        font-size: 0.85rem !important;
+        padding-left: 0.5rem !important;
+        padding-right: 0.5rem !important;
+    }
+    /* Clean card styling for dictionary results on mobile */
+    .dict-card {
+        background-color: rgba(128, 128, 128, 0.08);
+        border-left: 4px solid #2e7d32;
+        border-radius: 8px;
+        padding: 0.65rem 0.85rem;
+        margin-bottom: 0.6rem;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# 3. Expand Telegram Mini App window automatically if opened inside Telegram
+components.html("""
+<script src="https://telegram.org"></script>
+<script>
+    if (window.Telegram && window.Telegram.WebApp) {
+        window.Telegram.WebApp.ready();
+        window.Telegram.WebApp.expand();
+    }
+</script>
+""", height=0)
+
+# 4. Cache datasets
 @st.cache_data
 def load_data():
     with open("afaa_xonso_dictionary_final.json", "r", encoding="utf-8") as f:
@@ -30,7 +83,7 @@ def get_lesson_text(item):
         return item.get("text") or item.get("sentence") or item.get("content") or " ".join(str(v) for v in item.values())
     return str(item)
 
-# 2. Build Spellchecker Index (cached)
+# 5. Build Spellchecker Index
 @st.cache_data
 def build_vocab_index(_dictionary, _corpus):
     word_counts = Counter()
@@ -71,7 +124,7 @@ def check_spelling(sentence):
                 })
     return issues
 
-# 3. Load Gemini API Key safely from Streamlit Secrets
+# 6. Initialize Gemini Client
 api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", "")).strip()
 client = genai.Client(api_key=api_key) if api_key else None
 
@@ -92,7 +145,7 @@ def ask_tutor(user_text, task_mode):
 
     prompt = f"""You are an expert Afaa Xonso (Konso) language tutor and writing assistant.
 Task: {task_mode}
-Use ONLY the verified Afaa Xonso dictionary entries and Grade 1 textbook excerpts below. Do not invent Afaa Xonso words. Pay close attention to vowel length (a vs aa) and consonant doubling (t vs tt, n vs nn).
+Use ONLY the verified Afaa Xonso dictionary entries and Grade 1 textbook excerpts below. Do not invent Afaa Xonso words. Pay close attention to vowel length (a vs aa) and consonant doubling (t vs tt, n vs nn). Keep explanations concise for mobile readers.
 
 DICTIONARY CONTEXT:
 {json.dumps(dict_hits, ensure_ascii=False)}
@@ -114,61 +167,64 @@ USER INPUT: {user_text}
     except Exception as e:
         return spell_issues, f"AI Tutor error: {e}"
 
-# 4. Web App Interface
-st.title("🇪🇹 Afaa Xonso (Konso) AI Writing & Learning Platform")
-st.caption("Powered by the English–Afaa Xonso–Amharic School Dictionary & Grade 1 Curriculum")
+# 7. Compact Mobile Header & Tabs
+st.markdown("### 🇪🇹 Afaa Xonso AI")
 
-tab1, tab2, tab3 = st.tabs(["✍️ Smart Writing & AI Tutor", "📖 Trilingual Dictionary", "📚 Grade 1 Reading Lessons"])
+tab1, tab2, tab3 = st.tabs(["✍️ Write & AI", "📖 Dictionary", "📚 Lessons"])
 
 with tab1:
-    mode = st.radio(
-        "Choose Mode:",
-        ["Check grammar & spelling", "Translate to/from English", "Explain words & build example sentences"],
-        horizontal=True
+    mode = st.selectbox(
+        "Mode",
+        ["Check grammar & spelling", "Translate to/from English", "Explain words & build sentences"],
+        label_visibility="collapsed"
     )
     user_text = st.text_area(
-        "Enter Afaa Xonso or English text:",
-        placeholder="Example: Saara tika kolumaati ante",
-        height=120
+        "Enter text",
+        placeholder="Type in Afaa Xonso or English (e.g., Saara tika kolumaati ante)...",
+        height=100,
+        label_visibility="collapsed"
     )
     if st.button("Analyze & Check", type="primary"):
         if not user_text.strip():
             st.warning("Please type a sentence first.")
         else:
-            with st.spinner("Checking orthography and consulting curriculum..."):
+            with st.spinner("Checking spelling & grammar..."):
                 issues, reply = ask_tutor(user_text, mode)
             
-            st.subheader("Orthography & Spellcheck")
             if issues:
                 for item in issues:
-                    st.error(f"**{item['word']}**: {item['reason']} → Suggestions: `{', '.join(item['suggestions'])}`")
+                    st.error(f"**{item['word']}**: {item['reason']} → `{', '.join(item['suggestions'])}`")
             else:
-                st.success("✅ No obvious spelling or invalid-letter issues found.")
+                st.success("✅ Orthography looks good!")
 
-            st.subheader("AI Tutor Feedback")
             st.markdown(reply)
 
 with tab2:
-    query = st.text_input("Search in English, Afaa Xonso, or Amharic:", placeholder="e.g., water, bishaa, ውሃ")
+    query = st.text_input(
+        "Search",
+        placeholder="Search English, Afaa Xonso, or Amharic...",
+        label_visibility="collapsed"
+    )
     if query.strip():
         q = query.strip().lower()
         matches = [
-            {
-                "English": d.get("english", ""),
-                "POS": d.get("pos", ""),
-                "Afaa Xonso": d.get("afaa_xonso", ""),
-                "Amharic": d.get("amharic", ""),
-                "Subject": d.get("subject", "")
-            }
-            for d in dictionary
+            d for d in dictionary
             if q in d.get("english", "").lower() or q in d.get("afaa_xonso", "").lower() or q in d.get("amharic", "").lower()
-        ][:40]
-        st.write(f"Showing {len(matches)} result(s):")
-        st.dataframe(matches, use_container_width=True, hide_index=True)
+        ][:25]
+        st.caption(f"Showing {len(matches)} match(es)")
+        for d in matches:
+            pos_badge = f" `({d.get('pos')})`" if d.get("pos") else ""
+            subj_badge = f" • *{d.get('subject')}*" if d.get("subject") else ""
+            st.markdown(f"""
+            <div class="dict-card">
+                <strong>{d.get('afaa_xonso', '')}</strong>{pos_badge}{subj_badge}<br/>
+                🇬🇧 {d.get('english', '')} &nbsp;|&nbsp; 🇪🇹 {d.get('amharic', '')}
+            </div>
+            """, unsafe_allow_html=True)
 
 with tab3:
-    lesson_idx = st.slider("Select Lesson / Passage Number", min_value=1, max_value=len(corpus), value=1)
+    lesson_idx = st.slider("Passage #", min_value=1, max_value=len(corpus), value=1)
     item = corpus[lesson_idx - 1]
     unit = item.get("unit", f"Lesson {lesson_idx}") if isinstance(item, dict) else f"Lesson {lesson_idx}"
-    st.subheader(f"{unit} (Passage {lesson_idx} of {len(corpus)})")
-    st.write(get_lesson_text(item))
+    st.markdown(f"**{unit}** *(Passage {lesson_idx} of {len(corpus)})*")
+    st.info(get_lesson_text(item))
