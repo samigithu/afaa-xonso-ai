@@ -2,6 +2,8 @@ import os
 import json
 import re
 import uuid
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from collections import Counter
 from rapidfuzz import process, fuzz
 from google import genai
@@ -9,6 +11,9 @@ from telegram import (
     Update,
     InlineQueryResultArticle,
     InputTextMessageContent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    WebAppInfo,
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -63,10 +68,32 @@ def check_spelling(sentence):
                 issues.append(f"⚠️ *{w}*: check double vowels/consonants → {sugg}")
     return issues
 
-# 3. Initialize Gemini Client
+# 3. Initialize Gemini Client & App URL
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+MINI_APP_URL = "https://streamlit.app"
 client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
+
+def get_search_keyboard(prefill=""):
+    """Creates clickable inline buttons that trigger inline word search right in the chat bar."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "🔍 Search Afaa Xonso Word",
+                switch_inline_query_current_chat=prefill
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📤 Share Dictionary in Another Chat",
+                switch_inline_query=""
+            ),
+            InlineKeyboardButton(
+                "🚀 Open Full Learning App",
+                web_app=WebAppInfo(url=MINI_APP_URL)
+            )
+        ]
+    ])
 
 def ask_ai_tutor(user_text):
     spell_issues = check_spelling(user_text)
@@ -97,7 +124,7 @@ USER INPUT: {user_text}"""
     except Exception as e:
         return f"AI Tutor error: {e}"
 
-# 4. Handle Inline Queries (@bot_username query in ANY chat!)
+# 4. Handle Inline Queries (@bot_username query)
 async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query.query.strip()
     results = []
@@ -107,8 +134,14 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             InlineQueryResultArticle(
                 id=str(uuid.uuid4()),
                 title="🇪🇹 Type an English, Afaa Xonso, or Amharic word...",
-                description="Example: @afaa_xonso_ai_bot bishaa",
-                input_message_content=InputTextMessageContent("🇪🇹 *Afaa Xonso AI* — Type `@afaa_xonso_ai_bot <word>` in any chat to translate or spellcheck!", parse_mode="Markdown")
+                description="Example: bishaa, water, or Saara tika kolumaati",
+                input_message_content=InputTextMessageContent(
+                    "🇪🇹 *Afaa Xonso AI* — Tap below to search any word or check spelling!",
+                    parse_mode="Markdown"
+                ),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔍 Search Another Word", switch_inline_query_current_chat="")
+                ]])
             )
         )
         await update.inline_query.answer(results, cache_time=5)
@@ -116,7 +149,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
     q_lower = query.lower()
 
-    # A. Instant Spellcheck Card (if user types a sentence)
+    # A. Instant Spellcheck Card (if user types 2+ words)
     issues = check_spelling(query)
     if len(query.split()) >= 2:
         spell_summary = "\n".join(issues) if issues else "✅ Orthography looks good!"
@@ -129,6 +162,9 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                     f"✍️ *Afaa Xonso Spellcheck*\nInput: `{query}`\n\n{spell_summary}",
                     parse_mode="Markdown"
                 ),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔍 Search Word", switch_inline_query_current_chat="")
+                ]])
             )
         )
 
@@ -154,18 +190,22 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                     f"📖 *{ax}*{pos}\n🇬🇧 {en}\n🇪🇹 {am}",
                     parse_mode="Markdown"
                 ),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🔍 Search Another Word", switch_inline_query_current_chat="")
+                ]])
             )
         )
 
     await update.inline_query.answer(results, cache_time=10)
 
-# 5. Handle Direct Messages to the Bot (Full AI Tutor + Spellcheck)
+# 5. Direct Chat Commands & AI Tutor
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🇪🇹 *Nagaa! Welcome to Afaa Xonso AI!*\n\n"
-        "• *In this chat:* Send any Afaa Xonso or English sentence for full AI grammar & spelling help.\n"
-        "• *In ANY Telegram chat:* Type `@" + context.bot.username + " <word>` to search the trilingual dictionary inline!",
-        parse_mode="Markdown"
+        "• Tap *🔍 Search Afaa Xonso Word* below to look up any English, Afaa Xonso, or Amharic word right in the chat bar.\n"
+        "• Or send any sentence directly here for AI grammar & spelling feedback.",
+        parse_mode="Markdown",
+        reply_markup=get_search_keyboard("")
     )
 
 async def chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -173,18 +213,20 @@ async def chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     issues = check_spelling(user_text)
     spell_header = ("\n".join(issues) + "\n\n") if issues else ""
     ai_reply = ask_ai_tutor(user_text)
-    await update.message.reply_text(f"{spell_header}{ai_reply}", parse_mode="Markdown")
+    await update.message.reply_text(
+        f"{spell_header}{ai_reply}",
+        parse_mode="Markdown",
+        reply_markup=get_search_keyboard("")
+    )
 
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
-
+# 6. Health Check Server for Render
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Afaa Xonso Telegram Inline Bot is running!")
     def log_message(self, format, *args):
-        pass  # Keep Render logs clean
+        pass
 
 def run_health_server():
     port = int(os.environ.get("PORT", 10000))
@@ -192,14 +234,10 @@ def run_health_server():
     server.serve_forever()
 
 if __name__ == "__main__":
-    # 1. Start lightweight HTTP server so Render's port check succeeds immediately
     threading.Thread(target=run_health_server, daemon=True).start()
-
-    # 2. Start Telegram Inline & Chat Bot
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(InlineQueryHandler(inline_query_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_handler))
     print("Afaa Xonso Inline Bot is running...")
     app.run_polling()
-
