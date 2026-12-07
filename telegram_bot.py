@@ -71,7 +71,7 @@ def check_spelling(sentence):
 # 3. Initialize Gemini Client & App URL
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-MINI_APP_URL = "t.me/afaa_xonso_ai_bot/search"
+MINI_APP_URL = "https://afaa-xonso-ai-learn.streamlit.app"
 client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 
 def get_search_keyboard(prefill=""):
