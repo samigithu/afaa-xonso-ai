@@ -8,13 +8,12 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from google import genai
 from rapidfuzz import fuzz, process
 from telegram import (
-    ChosenInlineResult,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQueryResultArticle,
@@ -25,6 +24,7 @@ from telegram import (
 from telegram.constants import ParseMode
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     ChosenInlineResultHandler,
     CommandHandler,
     ContextTypes,
@@ -52,11 +52,8 @@ if not TELEGRAM_TOKEN:
 
 client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
 
-# Cache for pending inline AI queries (result_id -> user_query)
-PENDING_INLINE_AI: dict[str, str] = {}
-
 # ---------------------------------------------------------------------------
-# 1. Load Verified Afaa Xonso Datasets
+# 1. Load Verified Afaa Xonso Datasets (Exact Parity with streamlit_app.py)
 # ---------------------------------------------------------------------------
 with open("afaa_xonso_dictionary_final.json", "r", encoding="utf-8") as f:
     dictionary = json.load(f)
@@ -79,12 +76,12 @@ def get_lesson_text(item) -> str:
 
 
 def esc(text: str) -> str:
-    """Safely escape text for Telegram HTML parse mode so special chars never crash replies."""
+    """Safely escape text for Telegram HTML parse mode."""
     return html.escape(str(text or ""))
 
 
 # ---------------------------------------------------------------------------
-# 2. Build Spellchecker & Fast Search Index
+# 2. Build Spellchecker Index (Exact Parity with streamlit_app.py)
 # ---------------------------------------------------------------------------
 word_counts = Counter()
 for entry in dictionary:
@@ -101,58 +98,108 @@ VALID_WORDS = list(word_counts.keys())
 INVALID_LETTERS = set("gvzGVZ")
 
 
-def check_spelling(sentence: str) -> list[str]:
-    """Returns HTML-formatted orthography and gemination/vowel-length hints."""
+def check_spelling(sentence: str) -> list[dict]:
+    """
+    Mirrors streamlit_app.py check_spelling() with top-3 RapidFuzz suggestions
+    for both invalid orthography letters (g, v, z) and vowel/consonant doubling.
+    """
     words = re.findall(r"[a-zA-Z’'`]+", sentence)
     issues = []
     for w in words:
         w_norm = w.lower().replace("’", "'").replace("`", "'")
         bad_chars = [c for c in w if c in INVALID_LETTERS]
         if bad_chars:
-            issues.append(
-                f"❌ <b>{esc(w)}</b>: non-Afaa Xonso letter(s) <code>{esc(', '.join(bad_chars))}</code>"
-            )
+            suggestions = [
+                m[0] for m in process.extract(w_norm, VALID_WORDS, scorer=fuzz.WRatio, limit=3)
+            ]
+            issues.append({
+                "word": w,
+                "reason": f"Non-Afaa Xonso letter(s): {', '.join(bad_chars)}",
+                "suggestions": suggestions,
+            })
         elif w_norm not in word_counts and len(w_norm) > 2:
             matches = process.extract(w_norm, VALID_WORDS, scorer=fuzz.WRatio, limit=3)
             if matches and matches[0][1] >= 75:
-                sugg = ", ".join(f"<code>{esc(m[0])}</code>" for m in matches)
-                issues.append(f"⚠️ <b>{esc(w)}</b>: check double vowels/consonants → {sugg}")
+                issues.append({
+                    "word": w,
+                    "reason": "Check double vowels/consonants or spelling",
+                    "suggestions": [m[0] for m in matches],
+                })
     return issues
 
 
-def search_dictionary_entries(query: str, limit: int = 12) -> list[dict]:
-    """Combines instant substring matching with fuzzy fallback for typos."""
-    q_lower = query.lower().strip()
-    if not q_lower:
+def format_spell_issues_html(issues: list[dict]) -> str:
+    if not issues:
+        return "✅ Orthography looks good!"
+    lines = []
+    for item in issues:
+        sugg_str = ", ".join(f"<code>{esc(s)}</code>" for s in item.get("suggestions", []))
+        arrow = f" → {sugg_str}" if sugg_str else ""
+        lines.append(f"❌ <b>{esc(item['word'])}</b>: {esc(item['reason'])}{arrow}")
+    return "\n".join(lines)
+
+
+def format_spell_issues_plain(issues: list[dict]) -> str:
+    if not issues:
+        return "✅ Orthography looks good!"
+    parts = []
+    for item in issues:
+        sugg = ", ".join(item.get("suggestions", []))
+        parts.append(f"{item['word']}: {item['reason']}" + (f" -> {sugg}" if sugg else ""))
+    return " | ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 3. Dictionary Search & Bounded Query Cache (Bypasses 64-byte Telegram limit)
+# ---------------------------------------------------------------------------
+QUERY_CACHE: OrderedDict[str, str] = OrderedDict()
+MAX_CACHE_SIZE = 500
+
+
+def store_query(text: str) -> str:
+    token = uuid.uuid4().hex[:12]
+    QUERY_CACHE[token] = text
+    while len(QUERY_CACHE) > MAX_CACHE_SIZE:
+        QUERY_CACHE.popitem(last=False)
+    return token
+
+
+def get_cached_query(token: str) -> str:
+    return QUERY_CACHE.get(token, "")
+
+
+def search_dictionary_entries(query: str, limit: int = 15) -> list[dict]:
+    """Exact substring match first (matching streamlit_app.py), with fuzzy fallback."""
+    q = query.strip().lower()
+    if not q:
         return []
 
     exact_or_sub = []
-    seen_indices = set()
+    seen = set()
 
-    # 1. Prioritize prefix/substring matches
     for idx, d in enumerate(dictionary):
-        ax = d.get("afaa_xonso", "").lower()
-        en = d.get("english", "").lower()
-        am = d.get("amharic", "").lower()
-        if q_lower in ax or q_lower in en or q_lower in am:
+        if (
+            q in d.get("english", "").lower()
+            or q in d.get("afaa_xonso", "").lower()
+            or q in d.get("amharic", "").lower()
+        ):
             exact_or_sub.append(d)
-            seen_indices.add(idx)
+            seen.add(idx)
             if len(exact_or_sub) >= limit:
                 return exact_or_sub
 
-    # 2. Fuzzy fallback if fewer than `limit` matches found
     if len(exact_or_sub) < limit:
         choices = {
             idx: f"{d.get('afaa_xonso', '')} {d.get('english', '')} {d.get('amharic', '')}"
             for idx, d in enumerate(dictionary)
-            if idx not in seen_indices
+            if idx not in seen
         }
         fuzzy_hits = process.extract(
-            q_lower,
+            q,
             choices,
             scorer=fuzz.WRatio,
             limit=limit - len(exact_or_sub),
-            score_cutoff=68,
+            score_cutoff=70,
         )
         for _, _, idx in fuzzy_hits:
             exact_or_sub.append(dictionary[idx])
@@ -161,9 +208,61 @@ def search_dictionary_entries(query: str, limit: int = 12) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# 3. Keyboards & Non-Blocking AI Tutor
+# 4. Grounded Gemini AI Tutor (Exact Parity with streamlit_app.py)
 # ---------------------------------------------------------------------------
-def get_search_keyboard(prefill: str = "") -> InlineKeyboardMarkup:
+def _sync_ask_tutor(user_text: str, task_mode: str = "Check grammar, spelling & translate") -> tuple[list[dict], str]:
+    q_words = set(re.findall(r"[a-zA-Z’']+", user_text.lower()))
+    dict_hits = [
+        d for d in dictionary
+        if q_words & set(
+            re.findall(
+                r"[a-zA-Z’']+",
+                (d.get("english", "") + " " + d.get("afaa_xonso", "")).lower(),
+            )
+        )
+    ][:12]
+
+    lesson_hits = [
+        get_lesson_text(l)[:600]
+        for l in corpus
+        if q_words & set(re.findall(r"[a-zA-Z’']+", get_lesson_text(l).lower()))
+    ][:3]
+
+    spell_issues = check_spelling(user_text)
+
+    if not client:
+        return spell_issues, "⚠️ Missing <code>GEMINI_API_KEY</code> on the server."
+
+    prompt = f"""You are an expert Afaa Xonso (Konso) language tutor and writing assistant on Telegram.
+Task: {task_mode}
+Use ONLY the verified Afaa Xonso dictionary entries and Grade 1 textbook excerpts below. Do not invent Afaa Xonso words. Pay close attention to vowel length (a vs aa) and consonant doubling (t vs tt, n vs nn). Keep explanations concise and clear for Telegram chat using plain text (avoid markdown asterisks).
+
+DICTIONARY CONTEXT:
+{json.dumps(dict_hits, ensure_ascii=False)}
+
+TEXTBOOK CONTEXT:
+{json.dumps(lesson_hits, ensure_ascii=False)}
+
+SPELLCHECK REPORT:
+{json.dumps(spell_issues, ensure_ascii=False)}
+
+USER INPUT: {user_text}
+"""
+    try:
+        interaction = client.interactions.create(
+            model="gemini-3.5-flash-lite",
+            input=prompt,
+        )
+        return spell_issues, esc(interaction.output_text)
+    except Exception as e:
+        logger.error(f"Gemini API error: {e}")
+        return spell_issues, f"⚠️ AI Tutor error: {esc(e)}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Inline Keyboards
+# ---------------------------------------------------------------------------
+def get_main_keyboard(prefill: str = "") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
@@ -184,48 +283,30 @@ def get_search_keyboard(prefill: str = "") -> InlineKeyboardMarkup:
     ])
 
 
-def _sync_ask_ai_tutor(user_text: str, spell_issues: list[str]) -> str:
-    """Synchronous Gemini call executed inside a worker thread."""
-    if not client:
-        return "⚠️ Missing GEMINI_API_KEY."
-
-    q_words = set(re.findall(r"[a-zA-Z’']+", user_text.lower()))
-    dict_hits = [
-        d for d in dictionary
-        if q_words & set(
-            re.findall(
-                r"[a-zA-Z’']+",
-                (d.get("english", "") + " " + d.get("afaa_xonso", "")).lower(),
+def get_inline_result_keyboard(query_token: str = "", prefill: str = "") -> InlineKeyboardMarkup:
+    buttons = []
+    if query_token:
+        buttons.append([
+            InlineKeyboardButton(
+                "🤖 Ask AI Tutor (Grammar & Translate)",
+                callback_data=f"ai:{query_token}",
             )
-        )
-    ][:10]
-
-    lesson_hits = [
-        get_lesson_text(l)[:500]
-        for l in corpus
-        if q_words & set(re.findall(r"[a-zA-Z’']+", get_lesson_text(l).lower()))
-    ][:2]
-
-    prompt = f"""You are an expert Afaa Xonso (Konso) tutor on Telegram.
-Use ONLY the verified dictionary and Grade 1 textbook context below. Do not invent Afaa Xonso words.
-Keep replies concise, clear, and use plain text (no markdown asterisks).
-
-DICTIONARY: {json.dumps(dict_hits, ensure_ascii=False)}
-TEXTBOOK: {json.dumps(lesson_hits, ensure_ascii=False)}
-SPELLCHECK: {json.dumps(spell_issues, ensure_ascii=False)}
-
-USER INPUT: {user_text}"""
-
-    try:
-        res = client.interactions.create(model="gemini-3.5-flash-lite", input=prompt)
-        return esc(res.output_text)
-    except Exception as e:
-        logger.error(f"Gemini API error: {e}")
-        return "⚠️ AI Tutor is temporarily busy. Please try again in a moment."
+        ])
+    buttons.append([
+        InlineKeyboardButton(
+            "🔍 Search Word",
+            switch_inline_query_current_chat=prefill,
+        ),
+        InlineKeyboardButton(
+            "📱 Mini App",
+            url=MINI_APP_URL,
+        ),
+    ])
+    return InlineKeyboardMarkup(buttons)
 
 
 # ---------------------------------------------------------------------------
-# 4. Inline Query & Live Inline AI Result Handlers (@bot_username query)
+# 6. Inline Query, Chosen Inline Result & Callback Handlers
 # ---------------------------------------------------------------------------
 async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = (update.inline_query.query or "").strip()
@@ -235,133 +316,165 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         results.append(
             InlineQueryResultArticle(
                 id=str(uuid.uuid4()),
-                title="🇪🇹 Type an English, Afaa Xonso, or Amharic word...",
-                description="Example: bishaa, water, or Saara tika kolumaati",
+                title="🇪🇹 Type an English, Afaa Xonso, or Amharic word or sentence...",
+                description="Example: bishaa, water, or Saara tika kolumaati ante",
                 input_message_content=InputTextMessageContent(
                     "🇪🇹 <b>Afaa Xonso AI</b> — Tap below to search any word or check spelling!",
                     parse_mode=ParseMode.HTML,
                 ),
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔍 Search Another Word", switch_inline_query_current_chat="")
-                ]]),
+                reply_markup=get_inline_result_keyboard(prefill=""),
             )
         )
         await update.inline_query.answer(results, cache_time=5)
         return
 
-    # A. Live AI Tutor Inline Card (edits message automatically after user taps it)
-    if client:
-        ai_result_id = f"ai_{uuid.uuid4().hex[:16]}"
-        PENDING_INLINE_AI[ai_result_id] = query
-        if len(PENDING_INLINE_AI) > 500:
-            PENDING_INLINE_AI.pop(next(iter(PENDING_INLINE_AI)))
-
-        preview_text = query[:40]
-        results.append(
-            InlineQueryResultArticle(
-                id=ai_result_id,
-                title=f"🤖 Ask AI Tutor: '{preview_text}'",
-                description="Tap to translate or explain grammar live in this chat",
-                input_message_content=InputTextMessageContent(
-                    f"🤖 <b>Afaa Xonso AI Tutor</b>\n<i>Query:</i> {esc(query)}\n\n⏳ <i>Thinking...</i>",
-                    parse_mode=ParseMode.HTML,
-                ),
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔍 Search Another Word", switch_inline_query_current_chat="")
-                ]]),
-            )
-        )
-
-    # B. Instant Spellcheck Card (shown whenever user types 2+ words or has spelling issues)
+    q_token = store_query(query)
     issues = check_spelling(query)
-    if len(query.split()) >= 2 or issues:
-        spell_summary = "\n".join(issues) if issues else "✅ Orthography looks good!"
-        plain_preview = re.sub(r"<[^>]+>", "", spell_summary).replace("\n", " | ")[:95]
-        results.append(
-            InlineQueryResultArticle(
-                id=str(uuid.uuid4()),
-                title="✍️ Spellcheck Result (Tap to send)",
-                description=plain_preview,
-                input_message_content=InputTextMessageContent(
-                    f"✍️ <b>Afaa Xonso Spellcheck</b>\nInput: <code>{esc(query)}</code>\n\n{spell_summary}",
-                    parse_mode=ParseMode.HTML,
-                ),
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔍 Search Word", switch_inline_query_current_chat="")
-                ]]),
-            )
-        )
+    spell_html = format_spell_issues_html(issues)
+    spell_plain = format_spell_issues_plain(issues)
 
-    # C. Instant Trilingual Dictionary Cards (up to 12 matches)
-    matches = search_dictionary_entries(query, limit=12)
+    # Card 1: Instant Orthography & Spellcheck Card
+    results.append(
+        InlineQueryResultArticle(
+            id=f"sp_{q_token}",
+            title="✍️ Spellcheck & Orthography (Tap to send)",
+            description=spell_plain[:95],
+            input_message_content=InputTextMessageContent(
+                f"✍️ <b>Afaa Xonso Spellcheck</b>\n"
+                f"Input: <code>{esc(query)}</code>\n\n"
+                f"{spell_html}",
+                parse_mode=ParseMode.HTML,
+            ),
+            reply_markup=get_inline_result_keyboard(query_token=q_token, prefill=query),
+        )
+    )
+
+    # Card 2: Live AI Tutor Card (auto-updates via ChosenInlineResultHandler OR button tap)
+    preview = query if len(query) <= 38 else query[:35] + "..."
+    results.append(
+        InlineQueryResultArticle(
+            id=f"ai_{q_token}",
+            title=f"🤖 Ask AI Tutor: '{preview}'",
+            description="Tap to translate, check grammar, and explain words with Gemini AI",
+            input_message_content=InputTextMessageContent(
+                f"🤖 <b>Afaa Xonso AI Tutor</b>\n"
+                f"Input: <code>{esc(query)}</code>\n\n"
+                f"{spell_html}\n\n"
+                f"⏳ <i>Analyzing with Gemini AI... (or tap button below)</i>",
+                parse_mode=ParseMode.HTML,
+            ),
+            reply_markup=get_inline_result_keyboard(query_token=q_token, prefill=""),
+        )
+    )
+
+    # Card 3+: Instant Trilingual Dictionary Matches (matching streamlit_app.py)
+    matches = search_dictionary_entries(query, limit=15)
     for d in matches:
         ax = d.get("afaa_xonso", "")
         en = d.get("english", "")
         am = d.get("amharic", "")
-        pos_raw = d.get("pos", "")
-        pos = f" ({pos_raw})" if pos_raw else ""
+        pos = f" ({d.get('pos')})" if d.get("pos") else ""
+        subj = f" • {d.get('subject')}" if d.get("subject") else ""
+        word_token = store_query(ax or query)
 
         results.append(
             InlineQueryResultArticle(
-                id=str(uuid.uuid4()),
-                title=f"📖 {ax}{pos}",
+                id=f"dc_{uuid.uuid4().hex[:12]}",
+                title=f"📖 {ax}{pos}{subj}",
                 description=f"🇬🇧 {en} | 🇪🇹 {am}",
                 input_message_content=InputTextMessageContent(
-                    f"📖 <b>{esc(ax)}</b>{esc(pos)}\n🇬🇧 {esc(en)}\n🇪🇹 {esc(am)}",
+                    f"📖 <b>{esc(ax)}</b>{esc(pos)}<i>{esc(subj)}</i>\n"
+                    f"🇬🇧 {esc(en)}\n"
+                    f"🇪🇹 {esc(am)}",
                     parse_mode=ParseMode.HTML,
                 ),
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔍 Search Another Word", switch_inline_query_current_chat="")
-                ]]),
+                reply_markup=get_inline_result_keyboard(query_token=word_token, prefill=""),
             )
         )
 
-    await update.inline_query.answer(results, cache_time=5)
+    await update.inline_query.answer(results, cache_time=5, is_personal=True)
 
 
 async def chosen_inline_result_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Edits the inline message live once Gemini finishes generating the AI Tutor response."""
-    chosen: ChosenInlineResult = update.chosen_inline_result
+    """Fires automatically when a user selects the 'Ask AI Tutor' inline card."""
+    chosen = update.chosen_inline_result
     if not chosen or not chosen.result_id.startswith("ai_"):
         return
 
-    query = PENDING_INLINE_AI.pop(chosen.result_id, chosen.query or "").strip()
-    if not query or not chosen.inline_message_id:
+    token = chosen.result_id[3:]
+    user_text = get_cached_query(token) or (chosen.query or "").strip()
+    if not user_text or not chosen.inline_message_id:
         return
 
-    issues = check_spelling(query)
-    spell_header = ("\n".join(issues) + "\n\n") if issues else ""
-    ai_reply = await asyncio.to_thread(_sync_ask_ai_tutor, query, issues)
-
-    final_text = (
-        f"🤖 <b>Afaa Xonso AI Tutor</b>\n"
-        f"<i>Query:</i> {esc(query)}\n\n"
-        f"{spell_header}{ai_reply}"
-    )
+    issues, ai_reply = await asyncio.to_thread(_sync_ask_tutor, user_text)
+    spell_html = format_spell_issues_html(issues)
 
     try:
         await context.bot.edit_message_text(
             inline_message_id=chosen.inline_message_id,
-            text=final_text[:4096],
+            text=(
+                f"🤖 <b>Afaa Xonso AI Tutor</b>\n"
+                f"Input: <code>{esc(user_text)}</code>\n\n"
+                f"{spell_html}\n\n"
+                f"{ai_reply}"
+            ),
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("🔍 Search Another Word", switch_inline_query_current_chat="")
-            ]]),
+            reply_markup=get_inline_result_keyboard(prefill=""),
         )
     except Exception as e:
-        logger.error(f"Failed to edit inline AI message: {e}")
+        logger.warning(f"Could not edit inline message: {e}")
+
+
+async def inline_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fallback button handler so AI Tutor works in ANY chat even without /setinlinefeedback."""
+    cq = update.callback_query
+    if not cq or not cq.data or not cq.data.startswith("ai:"):
+        return
+
+    await cq.answer("🤖 Generating AI Tutor analysis...")
+    token = cq.data[3:]
+    user_text = get_cached_query(token)
+    if not user_text:
+        await cq.answer("Query expired — please search again.", show_alert=True)
+        return
+
+    issues, ai_reply = await asyncio.to_thread(_sync_ask_tutor, user_text)
+    spell_html = format_spell_issues_html(issues)
+    updated_text = (
+        f"🤖 <b>Afaa Xonso AI Tutor</b>\n"
+        f"Input: <code>{esc(user_text)}</code>\n\n"
+        f"{spell_html}\n\n"
+        f"{ai_reply}"
+    )
+
+    try:
+        if cq.inline_message_id:
+            await context.bot.edit_message_text(
+                inline_message_id=cq.inline_message_id,
+                text=updated_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_inline_result_keyboard(prefill=""),
+            )
+        elif cq.message:
+            await cq.edit_message_text(
+                text=updated_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=get_main_keyboard(""),
+            )
+    except Exception as e:
+        logger.warning(f"Callback edit failed: {e}")
 
 
 # ---------------------------------------------------------------------------
-# 5. Direct Chat Commands & Non-Blocking AI Tutor
+# 7. Direct Chat Commands & AI Tutor
 # ---------------------------------------------------------------------------
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "🇪🇹 <b>Nagaa! Welcome to Afaa Xonso AI!</b>\n\n"
-        "• Tap <b>🔍 Search Afaa Xonso Word</b> below to look up any English, Afaa Xonso, or Amharic word right in the chat bar.\n"
-        "• Or send any sentence directly here for AI grammar &amp; spelling feedback.",
+        "• Tap <b>🔍 Search Afaa Xonso Word</b> below to look up any English, Afaa Xonso, or Amharic word, run spellcheck, or ask the AI Tutor right in any chat.\n"
+        "• Or send any sentence directly here for instant orthography &amp; AI grammar feedback.",
         parse_mode=ParseMode.HTML,
-        reply_markup=get_search_keyboard(""),
+        reply_markup=get_main_keyboard(""),
     )
 
 
@@ -370,25 +483,22 @@ async def chat_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user_text:
         return
 
-    issues = check_spelling(user_text)
-    spell_header = ("\n".join(issues) + "\n\n") if issues else ""
-
-    ai_reply = await asyncio.to_thread(_sync_ask_ai_tutor, user_text, issues)
+    issues, ai_reply = await asyncio.to_thread(_sync_ask_tutor, user_text)
+    spell_header = f"{format_spell_issues_html(issues)}\n\n"
 
     await update.message.reply_text(
         f"{spell_header}{ai_reply}",
         parse_mode=ParseMode.HTML,
-        reply_markup=get_search_keyboard(""),
+        reply_markup=get_main_keyboard(""),
     )
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Prevents unhandled exceptions from crashing the polling loop."""
     logger.error("Unhandled Telegram update error:", exc_info=context.error)
 
 
 # ---------------------------------------------------------------------------
-# 6. Health Check Server & Continuous Keep-Alive for Render
+# 8. Health Check Server & Continuous Keep-Alive for Render
 # ---------------------------------------------------------------------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -407,7 +517,6 @@ def run_health_server() -> None:
 
 
 def keep_alive_pinger() -> None:
-    """Pings Render's external URL every 10 minutes to help prevent idle sleep."""
     if not RENDER_EXTERNAL_URL:
         return
     while True:
@@ -420,7 +529,7 @@ def keep_alive_pinger() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Entry Point with Auto-Restart Resilience
+# 9. Entry Point with Auto-Restart Resilience
 # ---------------------------------------------------------------------------
 def main() -> None:
     threading.Thread(target=run_health_server, daemon=True).start()
@@ -432,6 +541,7 @@ def main() -> None:
             app.add_handler(CommandHandler("start", start_cmd))
             app.add_handler(InlineQueryHandler(inline_query_handler))
             app.add_handler(ChosenInlineResultHandler(chosen_inline_result_handler))
+            app.add_handler(CallbackQueryHandler(inline_button_callback))
             app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_handler))
             app.add_error_handler(error_handler)
 
