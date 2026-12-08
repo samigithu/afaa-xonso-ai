@@ -238,12 +238,22 @@ st.session_state.setdefault("dictionary_query", "")
 st.session_state.setdefault("notice", "")
 
 
-def set_draft_text(text: str, mode: str | None = None, notice: str = ""):
-    st.session_state["draft_text"] = text
+def apply_pending_draft():
+    """Apply pending widget updates before widgets are instantiated."""
+    if "pending_draft_text" in st.session_state:
+        st.session_state["draft_text"] = st.session_state.pop("pending_draft_text")
+    if "pending_tutor_mode" in st.session_state:
+        st.session_state["tutor_mode"] = st.session_state.pop("pending_tutor_mode")
+    if "pending_notice" in st.session_state:
+        st.session_state["notice"] = st.session_state.pop("pending_notice")
+
+
+def queue_draft_text(text: str, mode: str | None = None, notice: str = ""):
+    st.session_state["pending_draft_text"] = text
     if mode:
-        st.session_state["tutor_mode"] = mode
+        st.session_state["pending_tutor_mode"] = mode
     if notice:
-        st.session_state["notice"] = notice
+        st.session_state["pending_notice"] = notice
 
 
 def run_tutor(text: str, mode: str):
@@ -276,7 +286,7 @@ with st.sidebar:
     ]
     for text, mode in examples:
         if st.button(text, key=f"example_{mode}_{text}", use_container_width=True):
-            set_draft_text(text, mode)
+            queue_draft_text(text, mode, "Prompt loaded into the Tutor tab.")
             st.rerun()
     st.divider()
     if st.button("Clear tutor history", use_container_width=True):
@@ -285,6 +295,8 @@ with st.sidebar:
 
 
 # 9. Main UI
+apply_pending_draft()
+
 st.markdown("### 🇪🇹 Afaa Xonso AI")
 st.caption("Check spelling, translate, explore the dictionary, and practice Grade 1 lessons.")
 
@@ -338,7 +350,7 @@ with tab1:
                     st.rerun()
         with action_cols[2]:
             if st.button("Clear text", use_container_width=True):
-                st.session_state["draft_text"] = ""
+                queue_draft_text("", st.session_state.get("tutor_mode"))
                 st.rerun()
 
         if analyze:
@@ -371,9 +383,10 @@ with tab1:
                                     key=f"sugg_{i}_{j}_{item['word']}_{suggestion}",
                                     use_container_width=True,
                                 ):
-                                    st.session_state["draft_text"] = apply_suggestion(
+                                    new_text = apply_suggestion(
                                         st.session_state["draft_text"], item["word"], suggestion
                                     )
+                                    queue_draft_text(new_text, st.session_state.get("tutor_mode"))
                                     st.rerun()
 
     st.divider()
@@ -458,11 +471,11 @@ with tab2:
         b1, b2 = st.columns(2)
         with b1:
             if st.button("Use in tutor", key=f"use_tutor_{idx}_{ax}_{en}"):
-                set_draft_text(ax or en, "Explain words & build sentences", "Sent to Tutor tab input. Open Tutor and click Analyze.")
+                queue_draft_text(ax or en, "Explain words & build sentences", "Sent to Tutor tab input. Open Tutor and click Analyze.")
                 st.rerun()
         with b2:
             if st.button("Translate this word", key=f"translate_{idx}_{ax}_{en}"):
-                set_draft_text(ax or en, "Translate to/from English", "Sent to Tutor tab input. Open Tutor and click Analyze.")
+                queue_draft_text(ax or en, "Translate to/from English", "Sent to Tutor tab input. Open Tutor and click Analyze.")
                 st.rerun()
 
 with tab3:
@@ -526,7 +539,7 @@ with tab3:
         with c1:
             if st.button("Explain this lesson", use_container_width=True):
                 prompt = f"Explain this Afaa Xonso lesson in simple English and give 3 key words: {lesson_text[:800]}"
-                set_draft_text(prompt, "Explain words & build sentences", "Lesson sent to Tutor tab input. Open Tutor and click Analyze.")
+                queue_draft_text(prompt, "Explain words & build sentences", "Lesson sent to Tutor tab input. Open Tutor and click Analyze.")
                 st.rerun()
         with c2:
             if st.button("Check lesson spelling", use_container_width=True):
